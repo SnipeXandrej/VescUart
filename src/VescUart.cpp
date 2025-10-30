@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "VescUart.h"
+#include <mutex>
 
 VescUart::VescUart(uint32_t timeout_ms) : _TIMEOUT(timeout_ms) {
 	nunchuck.valueX         = 127;
@@ -8,12 +9,12 @@ VescUart::VescUart(uint32_t timeout_ms) : _TIMEOUT(timeout_ms) {
 	nunchuck.upperButton  	= false;
 }
 
-void VescUart::setSerialPort(Stream* port)
+void VescUart::setSerialPort(MyUart* port)
 {
 	serialPort = port;
 }
 
-void VescUart::setDebugPort(Stream* port)
+void VescUart::setDebugPort(MyUart* port)
 {
 	debugPort = port;
 }
@@ -26,6 +27,8 @@ int VescUart::receiveUartMessage(uint8_t * payloadReceived) {
 	// Makes no sense to run this function if no serialPort is defined.
 	if (serialPort == NULL)
 		return -1;
+
+	xSemaphoreTake(mutex, portMAX_DELAY);
 
 	uint16_t counter = 0;
 	uint16_t endMessage = 256;
@@ -54,13 +57,13 @@ int VescUart::receiveUartMessage(uint8_t * payloadReceived) {
 					case 3:
 						// ToDo: Add Message Handling > 255 (starting with 3)
 						if( debugPort != NULL ){
-							debugPort->println("Message is larger than 256 bytes - not supported");
+							debugPort->printf("%s", "Message is larger than 256 bytes - not supported");
 						}
 					break;
 
 					default:
 						if( debugPort != NULL ){
-							debugPort->println("Unvalid start bit");
+							debugPort->printf("%s", "Unvalid start bit");
 						}
 					break;
 				}
@@ -74,7 +77,7 @@ int VescUart::receiveUartMessage(uint8_t * payloadReceived) {
 			if (counter == endMessage && messageReceived[endMessage - 1] == 3) {
 				messageReceived[endMessage] = 0;
 				if (debugPort != NULL) {
-					debugPort->println("End of message reached!");
+					debugPort->printf("%s", "End of message reached!");
 				}
 				messageRead = true;
 				break; // Exit if end of message is reached, even if there is still more data in the buffer.
@@ -82,7 +85,7 @@ int VescUart::receiveUartMessage(uint8_t * payloadReceived) {
 		}
 	}
 	if(messageRead == false && debugPort != NULL ) {
-		debugPort->println("Timeout");
+		debugPort->printf("%s", "Timeout");
 	}
 	
 	bool unpacked = false;
@@ -91,14 +94,19 @@ int VescUart::receiveUartMessage(uint8_t * payloadReceived) {
 		unpacked = unpackPayload(messageReceived, endMessage, payloadReceived);
 	}
 
+	uint16_t ret;
+
 	if (unpacked) {
 		// Message was read
-		return lenPayload; 
+		ret = lenPayload;
 	}
 	else {
 		// No Message Read
-		return 0;
+		ret = 0;
 	}
+
+	xSemaphoreGive(mutex);
+	return ret;
 }
 
 
@@ -113,7 +121,7 @@ bool VescUart::unpackPayload(uint8_t * message, int lenMes, uint8_t * payload) {
 	crcMessage += message[lenMes - 2];
 
 	if(debugPort!=NULL){
-		debugPort->print("SRC received: "); debugPort->println(crcMessage);
+		debugPort->print("SRC received: "); debugPort->printf("%d", crcMessage);
 	}
 
 	// Extract payload:
@@ -122,16 +130,16 @@ bool VescUart::unpackPayload(uint8_t * message, int lenMes, uint8_t * payload) {
 	crcPayload = crc16(payload, message[1]);
 
 	if( debugPort != NULL ){
-		debugPort->print("SRC calc: "); debugPort->println(crcPayload);
+		debugPort->print("SRC calc: "); debugPort->printf("%d", crcPayload);
 	}
 	
 	if (crcPayload == crcMessage) {
 		if( debugPort != NULL ) {
 			debugPort->print("Received: "); 
-			serialPrint(message, lenMes); debugPort->println();
+			serialPrint(message, lenMes);
 
 			debugPort->print("Payload :      ");
-			serialPrint(payload, message[1] - 1); debugPort->println();
+			serialPrint(payload, message[1] - 1);
 		}
 
 		return true;
@@ -140,9 +148,7 @@ bool VescUart::unpackPayload(uint8_t * message, int lenMes, uint8_t * payload) {
 	}
 }
 
-
 int VescUart::packSendPayload(uint8_t * payload, int lenPay) {
-
 	uint16_t crcPayload = crc16(payload, lenPay);
 	int count = 0;
 	uint8_t messageSend[256];
@@ -168,11 +174,12 @@ int VescUart::packSendPayload(uint8_t * payload, int lenPay) {
 	// messageSend[count] = NULL;
 	
 	if(debugPort!=NULL){
-		debugPort->print("Package to send: "); serialPrint(messageSend, count);
+		debugPort->print("Package to send: ");
+		serialPrint(messageSend, count);
 	}
 
 	// Sending package
-	if( serialPort != NULL )
+	if (serialPort != NULL)
 		serialPort->write(messageSend, count);
 
 	// Returns number of send bytes
@@ -217,6 +224,24 @@ bool VescUart::processReadPacket(uint8_t * message) {
 
 			return true;
 
+		case COMM_GET_MCCONF_TEMP: // Structure defined here: https://github.com/vedderb/bldc/blob/f7c2b34e1cff2234cae98be3abf0cd50e249558f/comm/commands.c#L1051
+
+			data_mcconf.l_current_min_scale = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_current_max_scale = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_min_erpm = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_max_erpm = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_min_duty = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_max_duty = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_watt_min = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_watt_max = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_in_current_min = buffer_get_float32_auto(message, &index);
+			data_mcconf.l_in_current_max = buffer_get_float32_auto(message, &index);
+
+			// data_mcconf.motor_poles = (uint8_t)message[index++];
+			// index += 4; // Skip 4 bytes // data_mcconf.gear_ratio = buffer_get_float32_auto(message, &index);
+			// index += 4; // Skip 4 bytes // data_mcconf.wheel_diameter = buffer_get_float32_auto(message, &index);
+
+			return true;
 		break;
 
 		/* case COMM_GET_VALUES_SELECTIVE:
@@ -249,6 +274,7 @@ bool VescUart::getFWversion(uint8_t canId){
 
 	uint8_t message[256];
 	int messageLength = receiveUartMessage(message);
+
 	if (messageLength > 0) { 
 		return processReadPacket(message); 
 	}
@@ -262,7 +288,7 @@ bool VescUart::getVescValues(void) {
 bool VescUart::getVescValues(uint8_t canId) {
 
 	if (debugPort!=NULL){
-		debugPort->println("Command: COMM_GET_VALUES "+String(canId));
+		debugPort->printf("Command: COMM_GET_VALUES %s", canId);
 	}
 
 	int32_t index = 0;
@@ -279,11 +305,92 @@ bool VescUart::getVescValues(uint8_t canId) {
 	uint8_t message[256];
 	int messageLength = receiveUartMessage(message);
 
-	if (messageLength > 55) {
+	if (messageLength > 0) {
 		return processReadPacket(message); 
 	}
 	return false;
 }
+
+bool VescUart::getMcconfTempValues(void) {
+	return getMcconfTempValues(0);
+}
+
+bool VescUart::getMcconfTempValues(uint8_t canId) {
+
+	if (debugPort!=NULL){
+		debugPort->printf("Command: COMM_GET_MCCONF_TEMP %d", canId);
+	}
+
+	int32_t index = 0;
+	int payloadSize = (canId == 0 ? 1 : 3);
+	uint8_t payload[payloadSize];
+	if (canId != 0) {
+		payload[index++] = { COMM_FORWARD_CAN };
+		payload[index++] = canId;
+	}
+	payload[index++] = { COMM_GET_MCCONF_TEMP };
+
+	packSendPayload(payload, payloadSize);
+
+	uint8_t message[256];
+	int messageLength = receiveUartMessage(message);
+
+	if (messageLength > 0) {
+		return processReadPacket(message);
+	}
+	return false;
+}
+
+void VescUart::setMcconfTempValues() {
+	return setMcconfTempValues(0);
+}
+
+void VescUart::setMcconfTempValues(uint8_t canId) {
+
+	if(debugPort!=NULL){
+		debugPort->printf("Command: COMM_SET_MCCONF_TEMP_SETUP %d", canId);
+	}
+	int32_t index = 0;
+	int payloadSize = 45; // 37
+	uint8_t payload[payloadSize];
+
+	if (canId != 0) {
+		payload[index++] = { COMM_FORWARD_CAN };
+		payload[index++] = canId;
+	}
+
+	payload[index++] = { COMM_SET_MCCONF_TEMP_SETUP }; // 1 byte
+	payload[index++] = 0; // buffer_append_bool(payload, false, &index);
+	payload[index++] = 0; // buffer_append_bool(payload, false, &index);
+	payload[index++] = 0; // buffer_append_bool(payload, false, &index);
+	payload[index++] = 0; // buffer_append_bool(payload, false, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_current_min_scale, &index); // 4 bytes
+	buffer_append_float32_auto(payload, data_mcconf.l_current_max_scale, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_min_erpm, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_max_erpm, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_min_duty, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_max_duty, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_watt_min, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_watt_max, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_in_current_min, &index);
+	buffer_append_float32_auto(payload, data_mcconf.l_in_current_max, &index);
+
+	// Serial.printf("index size: %ld\n", index);
+
+	// payload[index++] = data_mcconf.l_current_min_scale;
+	// payload[index++] = data_mcconf.l_current_max_scale;
+	// payload[index++] = data_mcconf.l_min_erpm;
+	// payload[index++] = data_mcconf.l_max_erpm;
+	// payload[index++] = data_mcconf.l_min_duty;
+	// payload[index++] = data_mcconf.l_max_duty;
+	// payload[index++] = data_mcconf.l_watt_min;
+	// payload[index++] = data_mcconf.l_watt_max;  // 36??
+	// // payload[index++] = data_mcconf.l_in_current_min;
+	// // payload[index++] = data_mcconf.l_in_current_max;
+
+	packSendPayload(payload, payloadSize);
+}
+
 void VescUart::setNunchuckValues() {
 	return setNunchuckValues(0);
 }
@@ -291,7 +398,7 @@ void VescUart::setNunchuckValues() {
 void VescUart::setNunchuckValues(uint8_t canId) {
 
 	if(debugPort!=NULL){
-		debugPort->println("Command: COMM_SET_CHUCK_DATA "+String(canId));
+		debugPort->printf("Command: COMM_SET_CHUCK_DATA %d\n", canId);
 	}	
 	int32_t index = 0;
 	int payloadSize = (canId == 0 ? 11 : 13);
@@ -316,9 +423,9 @@ void VescUart::setNunchuckValues(uint8_t canId) {
 	payload[index++] = 0;
 
 	if(debugPort != NULL){
-		debugPort->println("Nunchuck Values:");
-		debugPort->print("x="); debugPort->print(nunchuck.valueX); debugPort->print(" y="); debugPort->print(nunchuck.valueY);
-		debugPort->print(" LBTN="); debugPort->print(nunchuck.lowerButton); debugPort->print(" UBTN="); debugPort->println(nunchuck.upperButton);
+		debugPort->printf("Nunchuck Values:");
+		debugPort->printf("x="); debugPort->printf("%d", nunchuck.valueX); debugPort->printf(" y="); debugPort->printf("%d\n", nunchuck.valueY);
+		debugPort->printf(" LBTN="); debugPort->printf("%d", nunchuck.lowerButton); debugPort->printf(" UBTN="); debugPort->printf("%d\n", nunchuck.upperButton);
 	}
 
 	packSendPayload(payload, payloadSize);
@@ -329,6 +436,9 @@ void VescUart::setCurrent(float current) {
 }
 
 void VescUart::setCurrent(float current, uint8_t canId) {
+	if(debugPort!=NULL){
+		debugPort->printf("Command: COMM_SET_CURRENT %d\n", canId);
+	}
 	int32_t index = 0;
 	int payloadSize = (canId == 0 ? 5 : 7);
 	uint8_t payload[payloadSize];
@@ -415,28 +525,26 @@ void VescUart::serialPrint(uint8_t * data, int len) {
 	if(debugPort != NULL){
 		for (int i = 0; i <= len; i++)
 		{
-			debugPort->print(data[i]);
-			debugPort->print(" ");
+			debugPort->printf("%d\n", data[i]);
 		}
-		debugPort->println("");
 	}
 }
 
 void VescUart::printVescValues() {
 	if(debugPort != NULL){
-		debugPort->print("avgMotorCurrent: "); 	debugPort->println(data.avgMotorCurrent);
-		debugPort->print("avgInputCurrent: "); 	debugPort->println(data.avgInputCurrent);
-		debugPort->print("dutyCycleNow: "); 	debugPort->println(data.dutyCycleNow);
-		debugPort->print("rpm: "); 				debugPort->println(data.rpm);
-		debugPort->print("inputVoltage: "); 	debugPort->println(data.inpVoltage);
-		debugPort->print("ampHours: "); 		debugPort->println(data.ampHours);
-		debugPort->print("ampHoursCharged: "); 	debugPort->println(data.ampHoursCharged);
-		debugPort->print("wattHours: "); 		debugPort->println(data.wattHours);
-		debugPort->print("wattHoursCharged: "); debugPort->println(data.wattHoursCharged);
-		debugPort->print("tachometer: "); 		debugPort->println(data.tachometer);
-		debugPort->print("tachometerAbs: "); 	debugPort->println(data.tachometerAbs);
-		debugPort->print("tempMosfet: "); 		debugPort->println(data.tempMosfet);
-		debugPort->print("tempMotor: "); 		debugPort->println(data.tempMotor);
-		debugPort->print("error: "); 			debugPort->println(data.error);
+		debugPort->printf("avgMotorCurrent: "); 	debugPort->printf("%f\n", data.avgMotorCurrent);
+		debugPort->printf("avgInputCurrent: "); 	debugPort->printf("%f\n", data.avgInputCurrent);
+		debugPort->printf("dutyCycleNow: "); 	debugPort->printf("%f\n", data.dutyCycleNow);
+		debugPort->printf("rpm: "); 				debugPort->printf("%f\n", data.rpm);
+		debugPort->printf("inputVoltage: "); 	debugPort->printf("%f\n", data.inpVoltage);
+		debugPort->printf("ampHours: "); 		debugPort->printf("%f\n", data.ampHours);
+		debugPort->printf("ampHoursCharged: "); 	debugPort->printf("%f\n", data.ampHoursCharged);
+		debugPort->printf("wattHours: "); 		debugPort->printf("%f\n", data.wattHours);
+		debugPort->printf("wattHoursCharged: "); debugPort->printf("%f\n", static_cast<float>(data.wattHoursCharged));
+		debugPort->printf("tachometer: "); 		debugPort->printf("%f\n", data.tachometer);
+		debugPort->printf("tachometerAbs: "); 	debugPort->printf("%f\n", static_cast<float>(data.tachometerAbs));
+		debugPort->printf("tempMosfet: "); 		debugPort->printf("%f\n", data.tempMosfet);
+		debugPort->printf("tempMotor: "); 		debugPort->printf("%f\n", data.tempMotor);
+		// debugPort->printf("error: "); 			debugPort->printf(data.error);
 	}
 }

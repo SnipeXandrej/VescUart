@@ -5,6 +5,10 @@
 #include "datatypes.h"
 #include "buffer.h"
 #include "crc.h"
+#include <string>
+
+// this header is located in the ebike repository
+#include "../../../main/myUart.hpp"
 
 class VescUart
 {
@@ -28,6 +32,23 @@ class VescUart
         uint8_t id;
         mc_fault_code error; 
 	};
+
+  struct dataCurrentMCCONFTemp {
+        float l_current_min_scale;
+        float l_current_max_scale;
+        float l_min_erpm;
+        float l_max_erpm;
+        float l_min_duty;
+        float l_max_duty;
+        float l_watt_min;
+        float l_watt_max;
+        float l_in_current_min;
+        float l_in_current_max;
+        std::string name = "Default";
+        // int motor_poles;
+        // float gear_ratio;
+        // float wheel_diameter;
+  };
 
 	/** Struct to hold the nunchuck values to send over UART */
 	struct nunchuckPackage {
@@ -54,6 +75,8 @@ class VescUart
 		/** Variabel to hold measurements returned from VESC */
 		dataPackage data; 
 
+    dataCurrentMCCONFTemp data_mcconf;
+
 		/** Variabel to hold nunchuck values */
 		nunchuckPackage nunchuck; 
 
@@ -64,13 +87,13 @@ class VescUart
          * @brief      Set the serial port for uart communication
          * @param      port  - Reference to Serial port (pointer) 
          */
-        void setSerialPort(Stream* port);
+        void setSerialPort(MyUart* port);
 
         /**
          * @brief      Set the serial port for debugging
          * @param      port  - Reference to Serial port (pointer) 
          */
-        void setDebugPort(Stream* port);
+        void setDebugPort(MyUart* port);
 
         /**
          * @brief      Populate the firmware version variables
@@ -93,6 +116,34 @@ class VescUart
          * @return     True if successfull otherwise false
          */
         bool getVescValues(void);
+
+        /**
+         * @brief      Sends a command to VESC and stores the returned data
+         *
+         * @return     True if successfull otherwise false
+         */
+        bool getMcconfTempValues(uint8_t canId);
+
+        /**
+         * @brief      Sends a McConf temporary setup to VESC
+         *
+         * @return     True if successfull otherwise false
+         */
+        bool getMcconfTempValues(void);
+
+        /**
+         * @brief      Sends a McConf temporary setup to VESC
+         *
+         * @return     True if successfull otherwise false
+         */
+        void setMcconfTempValues(uint8_t canId);
+
+        /**
+         * @brief      Sends a command to VESC and stores the returned data
+         *
+         * @return     True if successfull otherwise false
+         */
+        void setMcconfTempValues(void);
 
         /**
          * @brief      Sends a command to VESC and stores the returned data
@@ -183,12 +234,14 @@ class VescUart
 
 	private: 
 
+    SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+
 		/** Variabel to hold the reference to the Serial object to use for UART */
-		Stream* serialPort = NULL;
+		MyUart* serialPort = NULL;
 
 		/** Variabel to hold the reference to the Serial object to use for debugging. 
 		  * Uses the class Stream instead of HarwareSerial */
-		Stream* debugPort = NULL;
+		MyUart* debugPort = NULL;
 
 		/**
 		 * @brief      Packs the payload and sends it over Serial
